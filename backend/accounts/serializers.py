@@ -1,3 +1,4 @@
+﻿import re
 from django.contrib.auth import authenticate, password_validation
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.db import IntegrityError, transaction
@@ -8,6 +9,18 @@ from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.utils import get_md5_hash_password
 from .models import ResidentialComplex, User
+
+
+PHONE_RE = re.compile(r'^\+7\d{10}$')
+
+
+def validate_phone_value(value):
+    value = (value or '').strip()
+    if not value:
+        raise serializers.ValidationError('Phone number is required.')
+    if not PHONE_RE.match(value):
+        raise serializers.ValidationError('Use the format +7 followed by 10 digits.')
+    return value
 
 
 class ResidentialComplexSerializer(serializers.ModelSerializer):
@@ -30,6 +43,9 @@ class UserSerializer(serializers.ModelSerializer):
         fields = ('id', 'email', 'first_name', 'last_name', 'address', 'phone', 'social_url',
                   'residential_complex', 'is_resident_verified')
         read_only_fields = ('id', 'email', 'residential_complex', 'is_resident_verified')
+
+    def validate_phone(self, value):
+        return validate_phone_value(value)
 
     def validate_social_url(self, value):
         if value and not value.startswith(('https://', 'http://')):
@@ -91,7 +107,9 @@ class RefreshSerializer(TokenRefreshSerializer):
         user = User.objects.filter(pk=token.get(api_settings.USER_ID_CLAIM), is_active=True).first()
         if not user or token.get(api_settings.REVOKE_TOKEN_CLAIM) != get_md5_hash_password(user.password):
             raise AuthenticationFailed('This session is no longer valid.', code='session_revoked')
-        return super().validate(attrs)
+        data = super().validate(attrs)
+        self.user = user
+        return data
 
 
 class PasswordConfirmationSerializer(serializers.Serializer):

@@ -1,8 +1,11 @@
-import secrets
+﻿import secrets
 from rest_framework.test import APITestCase
 from django.core.cache import cache
 from django.utils import timezone
 from .models import ResidentialComplex, User
+
+COOKIE = 'neighborrow_refresh'
+
 
 class AuthFlowTests(APITestCase):
     def test_register_login_refresh_me_logout(self):
@@ -19,13 +22,15 @@ class AuthFlowTests(APITestCase):
         response = self.client.post('/api/v1/auth/login', {
             'email': 'NEIGHBOR@example.com', 'password': password})
         self.assertEqual(response.status_code, 200)
+        self.assertNotIn('refresh', response.data)
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
         self.assertEqual(self.client.get('/api/v1/auth/me').data['email'], user.email)
         refreshed = self.client.post('/api/v1/auth/refresh', {
-            'refresh': response.data['refresh']})
+            'refresh': response.cookies[COOKIE].value})
         self.assertEqual(refreshed.status_code, 200)
+        self.assertEqual(refreshed.data['user']['email'], user.email)
         self.assertEqual(self.client.post('/api/v1/auth/logout',
-            {'refresh': refreshed.data['refresh']}).status_code, 204)
+            {'refresh': refreshed.cookies[COOKIE].value}).status_code, 204)
 
     def test_duplicate_email_is_rejected(self):
         password = 'Neighborrow-Safe-Pass-541!'
@@ -52,7 +57,7 @@ class AccountSecurityTests(APITestCase):
         response = self.client.post('/api/v1/auth/login', {'email': user.email, 'password': self.password})
         self.assertEqual(response.status_code, 200, response.data)
         self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
-        return response.data
+        return {**response.data, 'refresh': response.cookies[COOKIE].value}
 
     def test_profile_update_cannot_change_identity_or_permissions(self):
         self.login()
@@ -66,6 +71,17 @@ class AccountSecurityTests(APITestCase):
         self.assertFalse(self.user.is_staff)
         self.assertFalse(self.user.is_superuser)
         self.assertNotIn('password', response.data)
+
+    def test_profile_phone_is_required_and_validated(self):
+        self.login()
+        for bad in ('', '87001234567', '+7123'):
+            with self.subTest(phone=bad):
+                self.assertEqual(self.client.patch('/api/v1/auth/me', {'phone': bad}, format='json').status_code, 400)
+        self.assertEqual(self.client.patch('/api/v1/auth/me', {'first_name': 'Zed'}, format='json').status_code, 200)
+        response = self.client.patch('/api/v1/auth/me', {'phone': '+77009998877'}, format='json')
+        self.assertEqual(response.status_code, 200, response.data)
+        self.user.refresh_from_db()
+        self.assertEqual(self.user.phone, '+77009998877')
 
     def test_password_change_revokes_old_access_and_refresh(self):
         tokens = self.login()
@@ -101,7 +117,7 @@ class AccountSecurityTests(APITestCase):
         self.client.credentials()
         response = self.client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']})
         self.assertEqual(response.status_code, 200)
-        self.assertIn('refresh', response.data)
+        self.assertNotEqual(response.cookies[COOKIE].value, tokens['refresh'])
         self.assertEqual(self.client.post('/api/v1/auth/refresh', {'refresh': tokens['refresh']}).status_code, 401)
 
     def test_account_delete_requires_password_and_invalidates_tokens(self):
@@ -129,6 +145,7 @@ class AccountSecurityTests(APITestCase):
         self.assertEqual(self.client.get('/api/v1/auth/me').status_code, 401)
         self.assertEqual(self.client.post('/api/v1/auth/refresh', {'refresh': 'not-a-token'}).status_code, 401)
         self.login()
+        self.client.cookies.clear()
         self.assertEqual(self.client.post('/api/v1/auth/logout', {}, format='json').status_code, 400)
         self.assertEqual(self.client.post('/api/v1/auth/logout', {'refresh': []}, format='json').status_code, 400)
 
@@ -143,6 +160,99 @@ class AccountSecurityTests(APITestCase):
         self.assertEqual(statuses[-1], 429)
 
 
+class RefreshCookieTests(APITestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.password = 'Cookie-Safe-Pass-6123!'
+        cls.user = User.objects.create_user('cookie@example.com', cls.password, first_name='Kim')
+
+    def setUp(self):
+        cache.clear()
+
+    def login(self):
+        response = self.client.post('/api/v1/auth/login', {'email': self.user.email, 'password': self.password})
+        self.assertEqual(response.status_code, 200, response.data)
+        return response
+
+    def refresh(self, **extra):
+        return self.client.post('/api/v1/auth/refresh', {}, format='json', **extra)
+
+    def test_login_sets_httponly_refresh_cookie(self):
+        cookie = self.login().cookies[COOKIE]
+        self.assertTrue(cookie.value)
+        self.assertTrue(cookie['httponly'])
+        self.assertEqual(cookie['path'], '/api/v1/auth/')
+        self.assertEqual(cookie['samesite'], 'Lax')
+        self.assertEqual(int(cookie['max-age']), 7 * 24 * 3600)
+
+    def test_refresh_by_cookie_returns_user_and_rotates_cookie(self):
+        old = self.login().cookies[COOKIE].value
+        response = self.refresh()
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertIn('access', response.data)
+        self.assertNotIn('refresh', response.data)
+        self.assertEqual(response.data['user']['email'], self.user.email)
+        new = response.cookies[COOKIE].value
+        self.assertNotEqual(new, old)
+        self.assertTrue(response.cookies[COOKIE]['httponly'])
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+        self.assertEqual(self.client.get('/api/v1/auth/me').status_code, 200)
+        self.client.credentials()
+        # The rotated-out token is blacklisted; the new cookie keeps working.
+        self.assertEqual(self.client.post('/api/v1/auth/refresh', {'refresh': old}).status_code, 401)
+        self.assertEqual(self.refresh().status_code, 200)
+
+    def test_refresh_without_cookie_or_body_is_rejected(self):
+        self.assertEqual(self.refresh().status_code, 401)
+        self.assertEqual(self.client.post('/api/v1/auth/refresh').status_code, 401)
+
+    def test_invalid_cookie_is_rejected_and_cleared(self):
+        self.client.cookies[COOKIE] = 'not-a-token'
+        response = self.refresh()
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(response.cookies[COOKIE].value, '')
+        self.assertEqual(int(response.cookies[COOKIE]['max-age']), 0)
+
+    def test_cookie_refresh_requires_json_and_allowed_origin(self):
+        self.login()
+        self.assertEqual(self.client.post('/api/v1/auth/refresh', {}).status_code, 403)
+        self.assertEqual(self.refresh(HTTP_ORIGIN='https://evil.example').status_code, 403)
+        self.assertEqual(self.refresh(HTTP_ORIGIN='http://localhost:5173').status_code, 200)
+
+    def test_logout_by_cookie_blacklists_and_clears_cookie(self):
+        response = self.login()
+        token = response.cookies[COOKIE].value
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+        logout = self.client.post('/api/v1/auth/logout', {}, format='json')
+        self.assertEqual(logout.status_code, 204)
+        self.assertEqual(logout.cookies[COOKIE].value, '')
+        self.assertEqual(int(logout.cookies[COOKIE]['max-age']), 0)
+        self.client.credentials()
+        self.assertEqual(self.client.post('/api/v1/auth/refresh', {'refresh': token}).status_code, 401)
+        self.assertEqual(self.refresh().status_code, 401)
+
+    def test_password_change_invalidates_cookie_token(self):
+        response = self.login()
+        token = response.cookies[COOKIE].value
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+        new_password = 'Changed-Cookie-Pass-8812!'
+        change = self.client.post('/api/v1/auth/password/change', {'current_password': self.password,
+            'new_password': new_password, 'new_password_repeat': new_password})
+        self.assertEqual(change.status_code, 200)
+        self.assertEqual(change.cookies[COOKIE].value, '')
+        self.client.credentials()
+        # Even if the browser kept the old cookie, it no longer refreshes.
+        self.client.cookies[COOKIE] = token
+        self.assertEqual(self.refresh().status_code, 401)
+
+    def test_account_delete_clears_cookie(self):
+        response = self.login()
+        self.client.credentials(HTTP_AUTHORIZATION='Bearer ' + response.data['access'])
+        deleted = self.client.delete('/api/v1/auth/me', {'current_password': self.password}, format='json')
+        self.assertEqual(deleted.status_code, 204)
+        self.assertEqual(deleted.cookies[COOKIE].value, '')
+
+
 class ResidenceVerificationTests(APITestCase):
     @classmethod
     def setUpTestData(cls):
@@ -154,7 +264,8 @@ class ResidenceVerificationTests(APITestCase):
         cls.other_code = secrets.token_urlsafe(16)
         cls.other.set_code(cls.other_code)
         cls.other.save()
-        cls.user = User.objects.create_user('resident@example.com', 'Resident-Pass-9712!')
+        cls.user = User.objects.create_user('resident@example.com', 'Resident-Pass-9712!',
+                                       phone='+77001112233')
 
     def setUp(self):
         cache.clear()

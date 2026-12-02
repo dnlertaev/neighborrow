@@ -69,8 +69,9 @@ REST_FRAMEWORK = {
     'DEFAULT_PERMISSION_CLASSES': ['rest_framework.permissions.IsAuthenticated'],
     'DEFAULT_THROTTLE_CLASSES': ['rest_framework.throttling.AnonRateThrottle',
                                'rest_framework.throttling.UserRateThrottle'],
+    # Refresh has its own bucket: the frontend calls it on every page load and every ~15 minutes.
     'DEFAULT_THROTTLE_RATES': {'anon': '120/hour', 'user': '1000/hour', 'auth': '20/hour',
-                               'residence_verify': '5/hour'},
+                               'auth_refresh': '300/hour', 'residence_verify': '5/hour'},
     'DEFAULT_PAGINATION_CLASS': 'listings.pagination.ListingPagination',
     'PAGE_SIZE': 20,
 }
@@ -82,6 +83,18 @@ SIMPLE_JWT = {
 }
 CORS_ALLOWED_ORIGINS = env_list('CORS_ALLOWED_ORIGINS', 'http://localhost:3000,http://127.0.0.1:3000,http://localhost:4200,http://localhost:5173,http://127.0.0.1:5173')
 CORS_URLS_REGEX = r'^/api/.*$'
+# The browser must send/receive the httpOnly refresh cookie on cross-origin API calls.
+CORS_ALLOW_CREDENTIALS = True
+# The refresh token lives only in an httpOnly cookie scoped to the auth endpoints.
+REFRESH_COOKIE_NAME = 'neighborrow_refresh'
+REFRESH_COOKIE_PATH = '/api/v1/auth/'
+REFRESH_COOKIE_SECURE = (os.environ.get('REFRESH_COOKIE_SECURE') or ('0' if DEBUG else '1')).strip().lower() in ('1', 'true', 'yes')
+REFRESH_COOKIE_SAMESITE = {'lax': 'Lax', 'strict': 'Strict', 'none': 'None'}.get(
+    (os.environ.get('REFRESH_COOKIE_SAMESITE') or 'Lax').strip().lower())
+if REFRESH_COOKIE_SAMESITE is None:
+    raise ImproperlyConfigured('REFRESH_COOKIE_SAMESITE must be Lax, Strict or None.')
+if REFRESH_COOKIE_SAMESITE == 'None' and not REFRESH_COOKIE_SECURE:
+    raise ImproperlyConfigured('REFRESH_COOKIE_SAMESITE=None requires REFRESH_COOKIE_SECURE=1 (HTTPS).')
 CSRF_TRUSTED_ORIGINS = env_list('CSRF_TRUSTED_ORIGINS')
 SESSION_COOKIE_SECURE = not DEBUG
 CSRF_COOKIE_SECURE = not DEBUG

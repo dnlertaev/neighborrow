@@ -2,14 +2,37 @@ import assert from 'node:assert/strict';
 import { pathToFileURL } from 'node:url';
 const { NeighborrowApi, ApiError } = await import(pathToFileURL(process.env.API_CLIENT_MODULE));
 const base = process.env.TEST_API_URL;
-const owner = new NeighborrowApi(base), neighbor = new NeighborrowApi(base);
-const outsider = new NeighborrowApi(base), guest = new NeighborrowApi(base);
+// Minimal browser cookie jar: Node's fetch keeps no cookies, but the client relies on the httpOnly refresh cookie.
+function browser() {
+  const jar = new Map();
+  const transport = async (url, options = {}) => {
+    const headers = { ...options.headers };
+    if (options.credentials === 'include' && jar.size) headers.Cookie = [...jar].map(([name, value]) => `${name}=${value}`).join('; ');
+    const response = await fetch(url, { ...options, headers });
+    for (const line of response.headers.getSetCookie()) {
+      const [pair, ...attributes] = line.split(';'), index = pair.indexOf('=');
+      const name = pair.slice(0, index).trim(), value = pair.slice(index + 1).trim();
+      if (!value || value === '""' || attributes.some(a => /^\s*max-age=0\s*$/i.test(a))) { jar.delete(name); continue; }
+      assert(attributes.some(a => a.trim().toLowerCase() === 'httponly'), 'refresh cookie must be httpOnly');
+      jar.set(name, value);
+    }
+    return response;
+  };
+  return { transport, jar };
+}
+const ownerBrowser = browser();
+const owner = new NeighborrowApi(base, ownerBrowser.transport), neighbor = new NeighborrowApi(base, browser().transport);
+const outsider = new NeighborrowApi(base, browser().transport), guest = new NeighborrowApi(base, browser().transport);
+assert.equal(await guest.restore(), null);
 const password = 'Integration-Safe-Pass-931!';
+const phones = { owner: '+77001234567', neighbor: '+77001234568', outsider: '+77001234569' };
 const register = (api, name) => api.register({ email: `${name}@example.com`, password, password_repeat: password, first_name: name, last_name: 'Neighbor' });
+const setPhone = (api, name) => api.updateProfile({ phone: phones[name] });
 await register(owner, 'owner'); await register(neighbor, 'neighbor'); await register(outsider, 'outsider');
 await owner.login('owner@example.com', password);
 await neighbor.login('neighbor@example.com', password);
 await outsider.login('outsider@example.com', password);
+await setPhone(owner, 'owner'); await setPhone(neighbor, 'neighbor'); await setPhone(outsider, 'outsider');
 assert.equal((await owner.request('/auth/me')).is_resident_verified, false);
 await assert.rejects(owner.request('/listings'), e => e instanceof ApiError && e.status === 403);
 const complexes = await owner.request('/auth/residential-complexes');
@@ -25,9 +48,9 @@ await outsider.verifyResidence(complexB.id, process.env.TEST_COMPLEX_B_CODE);
 await assert.rejects(owner.verifyResidence(complexB.id, process.env.TEST_COMPLEX_A_CODE), e => e.status === 400);
 const categories = await guest.request('/categories'); assert.equal(categories.length, 6);
 const tools = categories.find(c => c.slug === 'tools');
-const payload = { type: 'offer', title: 'Integration hammer', description: 'For hanging shelves', category: tools.id, condition: 'good', duration: '2 hours', contact_phone: '+77001234567', contact_social: 'https://example.com/owner', latitude: 43.25, longitude: 76.95 };
+const payload = { type: 'offer', title: 'Integration hammer', description: 'For hanging shelves', category: tools.id, condition: 'good', duration: '2 hours', contact_social: 'https://example.com/owner', latitude: 43.25, longitude: 76.95 };
 const offer = await owner.request('/listings', { method: 'POST', body: payload });
-const request = await neighbor.request('/listings', { method: 'POST', body: { ...payload, type: 'request', title: 'Need hammer', contact_phone: '' } });
+const request = await neighbor.request('/listings', { method: 'POST', body: { ...payload, type: 'request', title: 'Need hammer' } });
 const otherOffer = await outsider.request('/listings', { method: 'POST', body: { ...payload, title: 'Other complex hammer' } });
 assert.equal(offer.mine, true); assert.equal(offer.owner.display_name, 'owner N.');
 await assert.rejects(guest.request('/listings'), e => e.status === 401);
@@ -44,7 +67,7 @@ const matches = await neighbor.request(`/listings/${request.id}/matches`); asser
 const interest = await neighbor.request(`/listings/${offer.id}/interest`, { method: 'POST' }); assert.equal(interest.created, true);
 assert.equal((await neighbor.request(`/listings/${offer.id}/interest`, { method: 'POST' })).created, false);
 assert.equal((await neighbor.request(`/listings/${offer.id}`)).has_responded, true);
-const contacts = await neighbor.request(`/listings/${offer.id}/contacts`); assert.equal(contacts.phone, payload.contact_phone);
+const contacts = await neighbor.request(`/listings/${offer.id}/contacts`); assert.equal(contacts.phone, phones.owner);
 assert((await owner.request('/activity')).results.some(a => a.type === 'offer_requested'));
 await owner.updateProfile({ first_name: 'Updated', address: 'Almaly, Almaty' });
 assert.equal((await owner.verifyResidence(complexB.id, process.env.TEST_COMPLEX_B_CODE)).residential_complex.id, complexB.id);
@@ -54,17 +77,24 @@ await assert.rejects(neighbor.request(`/listings/${offer.id}/contacts`), e => e.
 const movedOffer = await owner.request('/listings', { method: 'POST', body: { ...payload, title: 'New complex hammer' } });
 assert((await outsider.request('/listings')).results.some(item => item.id === movedOffer.id));
 await assert.rejects(neighbor.request(`/listings/${movedOffer.id}`), e => e.status === 404);
-await owner.logout();
-// A fresh client models a page reload: stored records remain after another login.
-const reloaded = new NeighborrowApi(base); await reloaded.login('owner@example.com', password);
+// A fresh client with the same cookie jar models a page reload: the session is restored from the cookie.
+const restored = new NeighborrowApi(base, ownerBrowser.transport);
+assert.equal((await restored.restore()).email, 'owner@example.com');
+assert.equal((await restored.request('/auth/me')).first_name, 'Updated');
+await restored.logout();
+assert.equal(ownerBrowser.jar.size, 0);
+assert.equal(await new NeighborrowApi(base, ownerBrowser.transport).restore(), null);
+const reloaded = new NeighborrowApi(base, ownerBrowser.transport); await reloaded.login('owner@example.com', password);
 assert.equal((await reloaded.request('/auth/me')).first_name, 'Updated');
 assert.equal((await reloaded.request('/listings?mine=true')).count, 1);
 await reloaded.request(`/listings/${movedOffer.id}`, { method: 'PATCH', body: { available: false } });
 assert.equal((await neighbor.request(`/listings/${request.id}/matches`)).count, 0);
 await reloaded.changePassword(password, 'Updated-Integration-Pass-842!', 'Updated-Integration-Pass-842!');
 await assert.rejects(reloaded.request('/auth/me'), e => e.status === 401);
+assert.equal(await new NeighborrowApi(base, ownerBrowser.transport).restore(), null);
 await reloaded.login('owner@example.com', 'Updated-Integration-Pass-842!');
 await reloaded.deleteAccount('Updated-Integration-Pass-842!');
+assert.equal(await new NeighborrowApi(base, ownerBrowser.transport).restore(), null);
 await assert.rejects(neighbor.request(`/listings/${offer.id}`), e => e.status === 404);
 await neighbor.request(`/listings/${request.id}`, { method: 'DELETE' });
 await neighbor.logout();

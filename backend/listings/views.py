@@ -83,6 +83,8 @@ class ListingViewSet(viewsets.ModelViewSet):
 
     @transaction.atomic
     def perform_create(self, serializer):
+        if not self.request.user.phone:
+            raise ValidationError({'detail': 'Add your phone number in your profile before publishing a listing.'})
         listing = serializer.save(owner=self.request.user)
         add_activity(listing, self.request.user, f'{listing.type}_created', 'Created a new listing')
 
@@ -99,9 +101,9 @@ class ListingViewSet(viewsets.ModelViewSet):
     @action(detail=True, methods=['get'], permission_classes=[IsVerifiedResident])
     def contacts(self, request, pk=None):
         listing = self.get_object()
-        # Contacts are explicitly published per listing, never taken from a private profile.
+        # The phone comes from the owner's profile; the social link is set per listing.
         return Response({'owner': PublicUserSerializer(listing.owner).data,
-                         'phone': listing.contact_phone, 'social_url': listing.contact_social})
+                         'phone': listing.owner.phone, 'social_url': listing.contact_social})
 
     @action(detail=True, methods=['get'])
     def matches(self, request, pk=None):

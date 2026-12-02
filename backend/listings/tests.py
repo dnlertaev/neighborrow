@@ -12,8 +12,10 @@ class ListingAPITests(APITestCase):
     def setUpTestData(cls):
         cls.owner = User.objects.create_user('owner@example.com', 'Owner-pass-7241!', first_name='Sam',
                                             last_name='Brown', phone='+77000000000', address='Private street')
-        cls.neighbor = User.objects.create_user('neighbor@example.com', 'Neighbor-pass-7341!')
-        cls.third = User.objects.create_user('third@example.com', 'Third-pass-8931!')
+        cls.neighbor = User.objects.create_user('neighbor@example.com', 'Neighbor-pass-7341!',
+                                               phone='+77000000001')
+        cls.third = User.objects.create_user('third@example.com', 'Third-pass-8931!',
+                                            phone='+77000000002')
         cls.complex = ResidentialComplex(name='Shared Complex')
         cls.complex.set_code(secrets.token_urlsafe(16))
         cls.complex.save()
@@ -162,10 +164,23 @@ class ListingAPITests(APITestCase):
         self.client.force_authenticate(user=None)
         self.assertEqual(self.client.get(url).status_code, 401)
         self.authenticate(self.neighbor)
-        self.assertEqual(self.client.get(url).data['phone'], '+77001234567')
-        self.offer.contact_phone = ''
+        self.offer.contact_phone = '+79990000000'
         self.offer.save()
-        self.assertEqual(self.client.get(url).data['phone'], '')
+        self.assertEqual(self.client.get(url).data['phone'], '+77000000000')
+        self.owner.phone = '+77005550000'
+        self.owner.save()
+        self.assertEqual(self.client.get(url).data['phone'], '+77005550000')
+
+    def test_create_requires_phone_in_profile(self):
+        self.neighbor.phone = ''
+        self.neighbor.save()
+        self.authenticate(self.neighbor)
+        before = Listing.objects.count()
+        response = self.client.post('/api/v1/listings', self.payload())
+        self.assertEqual(response.status_code, 400)
+        self.assertEqual(response.data['detail'],
+                         'Add your phone number in your profile before publishing a listing.')
+        self.assertEqual(Listing.objects.count(), before)
 
     def test_matches_exclude_wrong_type_category_owner_unavailable_and_expired(self):
         request = Listing.objects.create(owner=self.neighbor, type='request', title='Need hammer',
@@ -262,11 +277,11 @@ class ResidentialComplexIsolationTests(APITestCase):
         cls.complex_b = ResidentialComplex(name='Complex B')
         cls.complex_b.set_code(secrets.token_urlsafe(16))
         cls.complex_b.save()
-        cls.owner_a = User.objects.create_user('a@example.com', 'Owner-A-pass-7241!',
+        cls.owner_a = User.objects.create_user('a@example.com', 'Owner-A-pass-7241!', phone='+77001234567',
             residential_complex=cls.complex_a, residential_verified_at=timezone.now())
-        cls.neighbor_a = User.objects.create_user('neighbor-a@example.com', 'Neighbor-A-pass-7341!',
+        cls.neighbor_a = User.objects.create_user('neighbor-a@example.com', 'Neighbor-A-pass-7341!', phone='+77000000003',
             residential_complex=cls.complex_a, residential_verified_at=timezone.now())
-        cls.owner_b = User.objects.create_user('b@example.com', 'Owner-B-pass-7441!',
+        cls.owner_b = User.objects.create_user('b@example.com', 'Owner-B-pass-7441!', phone='+77007654321',
             residential_complex=cls.complex_b, residential_verified_at=timezone.now())
         cls.unverified = User.objects.create_user('unverified@example.com', 'Unverified-pass-7541!')
         cls.tools = Category.objects.get(slug='tools')

@@ -1,15 +1,15 @@
+from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from rest_framework import generics, permissions, status
-from rest_framework.exceptions import ValidationError
+from rest_framework.exceptions import AuthenticationFailed, PermissionDenied, ValidationError
 from rest_framework.response import Response
 from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
-from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 from rest_framework_simplejwt.settings import api_settings
 from rest_framework_simplejwt.tokens import RefreshToken
 from rest_framework_simplejwt.token_blacklist.models import BlacklistedToken, OutstandingToken
-from rest_framework_simplejwt.views import TokenRefreshView
 from .models import ResidentialComplex, User
 from listings.models import Listing
 from .serializers import (LoginSerializer, LogoutSerializer, RegisterSerializer, UserSerializer,
@@ -28,6 +28,44 @@ class RegisterView(AuthThrottleMixin, generics.CreateAPIView):
     serializer_class = RegisterSerializer
 
 
+def set_refresh_cookie(response, token):
+    response.set_cookie(
+        settings.REFRESH_COOKIE_NAME, str(token),
+        max_age=int(api_settings.REFRESH_TOKEN_LIFETIME.total_seconds()),
+        path=settings.REFRESH_COOKIE_PATH, secure=settings.REFRESH_COOKIE_SECURE,
+        httponly=True, samesite=settings.REFRESH_COOKIE_SAMESITE)
+    return response
+
+
+def clear_refresh_cookie(response):
+    response.delete_cookie(settings.REFRESH_COOKIE_NAME, path=settings.REFRESH_COOKIE_PATH,
+                           samesite=settings.REFRESH_COOKIE_SAMESITE)
+    return response
+
+
+def refresh_from_request(request):
+    """Return (token, from_cookie). A token in the body wins; otherwise the httpOnly cookie is used.
+
+    CSRF protection for the cookie path: browsers attach cookies to cross-site requests, so a
+    cookie-authenticated call must be JSON (an HTML form cannot send application/json, and a
+    cross-site fetch with it triggers a CORS preflight that only CORS_ALLOWED_ORIGINS pass) and,
+    when the browser sends an Origin header, it must be this API's own origin or an allowed one.
+    """
+    if 'refresh' in request.data:
+        return request.data.get('refresh'), False
+    token = request.COOKIES.get(settings.REFRESH_COOKIE_NAME)
+    if not token:
+        return None, False
+    if request.content_type.split(';')[0].strip().lower() != 'application/json':
+        raise PermissionDenied('Send this request as application/json.')
+    origin = request.headers.get('Origin')
+    allowed = {*settings.CORS_ALLOWED_ORIGINS, *settings.CSRF_TRUSTED_ORIGINS,
+               f'{request.scheme}://{request.get_host()}'}
+    if origin and origin not in allowed:
+        raise PermissionDenied('Origin not allowed.')
+    return token, True
+
+
 class LoginView(AuthThrottleMixin, APIView):
     permission_classes = (permissions.AllowAny,)
     authentication_classes = ()
@@ -37,12 +75,35 @@ class LoginView(AuthThrottleMixin, APIView):
         serializer.is_valid(raise_exception=True)
         user = serializer.validated_data['user']
         refresh = RefreshToken.for_user(user)
-        return Response({'access': str(refresh.access_token), 'refresh': str(refresh),
-                         'user': UserSerializer(user).data})
+        # The refresh token is only delivered as an httpOnly cookie, never to JavaScript.
+        response = Response({'access': str(refresh.access_token), 'user': UserSerializer(user).data})
+        return set_refresh_cookie(response, refresh)
 
 
-class RefreshView(AuthThrottleMixin, TokenRefreshView):
-    serializer_class = RefreshSerializer
+class RefreshView(APIView):
+    permission_classes = (permissions.AllowAny,)
+    authentication_classes = ()
+    throttle_classes = (ScopedRateThrottle,)
+    throttle_scope = 'auth_refresh'
+
+    def post(self, request):
+        token, from_cookie = refresh_from_request(request)
+        if not token:
+            return Response({'detail': 'No refresh token provided.', 'code': 'token_not_valid'},
+                            status=status.HTTP_401_UNAUTHORIZED)
+        serializer = RefreshSerializer(data={'refresh': token}, context={'request': request})
+        try:
+            serializer.is_valid(raise_exception=True)
+        except (TokenError, InvalidToken, AuthenticationFailed) as exc:
+            detail = exc.args[0] if isinstance(exc, TokenError) else exc.detail
+            response = Response({'detail': detail, 'code': 'token_not_valid'},
+                                status=status.HTTP_401_UNAUTHORIZED)
+            return clear_refresh_cookie(response) if from_cookie else response
+        response = Response({'access': serializer.validated_data['access'],
+                             'user': UserSerializer(serializer.user).data})
+        rotated = serializer.validated_data.get('refresh')
+        # With ROTATE_REFRESH_TOKENS the old token is blacklisted, so the cookie must be replaced.
+        return set_refresh_cookie(response, rotated) if rotated else response
 
 
 class ResidentialComplexListView(generics.ListAPIView):
@@ -82,7 +143,8 @@ class VerifyResidenceView(APIView):
 
 class LogoutView(APIView):
     def post(self, request):
-        serializer = LogoutSerializer(data=request.data)
+        token, from_cookie = refresh_from_request(request)
+        serializer = LogoutSerializer(data={'refresh': token} if token is not None else {})
         serializer.is_valid(raise_exception=True)
         try:
             token = RefreshToken(serializer.validated_data['refresh'])
@@ -90,8 +152,9 @@ class LogoutView(APIView):
                 return Response({'detail': 'Invalid refresh token.'}, status=400)
             token.blacklist()
         except (KeyError, TokenError):
-            return Response({'detail': 'Invalid refresh token.'}, status=400)
-        return Response(status=status.HTTP_204_NO_CONTENT)
+            response = Response({'detail': 'Invalid refresh token.'}, status=400)
+            return clear_refresh_cookie(response) if from_cookie else response
+        return clear_refresh_cookie(Response(status=status.HTTP_204_NO_CONTENT))
 
 
 def revoke_refresh_tokens(user):
@@ -112,7 +175,7 @@ class MeView(generics.RetrieveUpdateDestroyAPIView):
         with transaction.atomic():
             revoke_refresh_tokens(request.user)
             request.user.delete()
-        return Response(status=204)
+        return clear_refresh_cookie(Response(status=204))
 
 
 class PasswordChangeView(AuthThrottleMixin, APIView):
@@ -123,4 +186,4 @@ class PasswordChangeView(AuthThrottleMixin, APIView):
             request.user.set_password(serializer.validated_data['new_password'])
             request.user.save(update_fields=['password'])
             revoke_refresh_tokens(request.user)
-        return Response({'detail': 'Password changed. Sign in again.'})
+        return clear_refresh_cookie(Response({'detail': 'Password changed. Sign in again.'}))

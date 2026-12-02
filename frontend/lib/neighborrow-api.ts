@@ -1,4 +1,4 @@
-export type ResidentialComplex = { id: number; name: string };
+﻿export type ResidentialComplex = { id: number; name: string };
 export type User = { id: number; email: string; first_name: string; last_name: string; address: string; phone: string; social_url: string; residential_complex: ResidentialComplex | null; is_resident_verified: boolean };
 export type Category = { id: number; name: string; slug: string };
 export type Listing = {
@@ -12,7 +12,8 @@ export type Listing = {
 export type Contacts = { owner: Listing["owner"]; phone: string; social_url: string };
 export type Activity = { id: number; actor: Listing["owner"] | null; type: string; listing: number | null; item_title: string; description: string; created_at: string };
 export type Page<T> = { count: number; next: string | null; previous: string | null; results: T[] };
-type Session = { access: string; refresh: string; user: User };
+// The refresh token never reaches JavaScript: the API keeps it in an httpOnly cookie.
+type Session = { access: string; user: User };
 type RequestOptions = { method?: string; body?: unknown | (() => unknown); signal?: AbortSignal; authenticated?: boolean };
 
 function errorMessage(data: unknown): string {
@@ -29,17 +30,23 @@ export class ApiError extends Error {
   }
 }
 
-// Tokens stay in this instance's memory. No passwords or JWTs are written to browser storage.
+// The access token stays in this instance's memory; the refresh token is an httpOnly cookie set by the API.
+// No passwords or JWTs are written to browser storage.
 export class NeighborrowApi {
-  private base: string;
+  private baseSource: string | (() => string);
   private transport: typeof fetch;
   private session: Session | null = null;
   private epoch = 0;
   private refreshTask: Promise<void> | null = null;
+  private restoreTask: Promise<User | null> | null = null;
   private listeners = new Set<(user: User | null) => void>();
-  constructor(base: string, transport: typeof fetch = globalThis.fetch.bind(globalThis)) {
-    this.base = base.replace(/\/$/, ""); this.transport = transport;
+  // `base` may be a function so the URL can be derived from `window.location` lazily, in the browser.
+  constructor(base: string | (() => string), transport: typeof fetch = globalThis.fetch.bind(globalThis)) {
+    this.baseSource = base; this.transport = transport;
   }
+  private get base() { return (typeof this.baseSource === "function" ? this.baseSource() : this.baseSource).replace(/\/$/, ""); }
+  /** True while restore() is checking the refresh cookie, so the UI can wait instead of showing "signed out". */
+  get restoring() { return this.restoreTask !== null; }
   subscribe(listener: (user: User | null) => void) {
     this.listeners.add(listener); listener(this.session?.user ?? null);
     return () => { this.listeners.delete(listener); };
@@ -52,22 +59,52 @@ export class NeighborrowApi {
     try { return text ? JSON.parse(text) : undefined; }
     catch { throw new ApiError(response.status, "The server returned an unexpected response. Please try again."); }
   }
+  // The refresh token travels only in the httpOnly cookie. The JSON content type is required by the
+  // API for cookie-authenticated calls (CSRF protection), so the body is an empty JSON object.
+  private postRefresh() {
+    return this.transport(`${this.base}/auth/refresh`, {
+      method: "POST", headers: { Accept: "application/json", "Content-Type": "application/json" },
+      body: "{}", credentials: "include",
+    });
+  }
+  /**
+   * Called on page load: if the browser still has a valid refresh cookie, start a session from it.
+   * Any failure (no cookie, revoked token, network error) silently leaves the user signed out.
+   */
+  restore(): Promise<User | null> {
+    if (this.session) return Promise.resolve(this.session.user);
+    if (this.restoreTask) return this.restoreTask;
+    const epoch = this.epoch;
+    const task = (async () => {
+      try {
+        const response = await this.postRefresh();
+        const data = response.ok ? await this.decode(response) : undefined;
+        // A login or logout that happened meanwhile wins over the restored session.
+        if (epoch !== this.epoch || !data?.access || !data?.user) return this.session?.user ?? null;
+        this.epoch++; this.session = { access: data.access, user: data.user }; this.refreshTask = null;
+        return this.session.user;
+      } catch { return this.session?.user ?? null; }
+    })().finally(() => {
+      // Clear the flag before notifying listeners so they observe `restoring === false`.
+      if (this.restoreTask === task) this.restoreTask = null;
+      this.emit();
+    });
+    this.restoreTask = task;
+    return task;
+  }
   private async refresh() {
     if (this.refreshTask) return this.refreshTask;
     const current = this.session, epoch = this.epoch;
     if (!current) throw new ApiError(401, "Please sign in to continue.");
     const task = (async () => {
-      const response = await this.transport(`${this.base}/auth/refresh`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ refresh: current.refresh }), credentials: "omit",
-      });
+      const response = await this.postRefresh();
       const data = await this.decode(response);
       if (epoch !== this.epoch) throw new DOMException("Session changed", "AbortError");
       if (!response.ok) {
         if (response.status === 401 || response.status === 400) this.clearSession();
         throw new ApiError(response.status, data);
       }
-      this.session = { ...current, access: data.access, refresh: data.refresh };
+      this.session = { access: data.access, user: data.user ?? current.user };
     })();
     this.refreshTask = task;
     try { await task; } finally { if (this.refreshTask === task) this.refreshTask = null; }
@@ -82,7 +119,7 @@ export class NeighborrowApi {
       const body = typeof options.body === "function" ? options.body() : options.body;
       if (body !== undefined) headers["Content-Type"] = "application/json";
       return this.transport(`${this.base}${path}`, { method: options.method || "GET", headers,
-        body: body === undefined ? undefined : JSON.stringify(body), signal: options.signal, credentials: "omit" });
+        body: body === undefined ? undefined : JSON.stringify(body), signal: options.signal, credentials: "include" });
     };
     let response = await send();
     if (epoch !== this.epoch) throw new DOMException("Session changed", "AbortError");
@@ -118,7 +155,8 @@ export class NeighborrowApi {
     if (this.session) { this.session = { ...this.session, user }; this.emit(); } return user;
   }
   async logout() {
-    try { if (this.session) await this.request("/auth/logout", { method: "POST", body: () => ({ refresh: this.session?.refresh }) }); }
+    // The API reads the refresh token from the cookie, blacklists it and clears the cookie.
+    try { if (this.session) await this.request("/auth/logout", { method: "POST", body: {} }); }
     finally { this.clearSession(); }
   }
   async changePassword(current_password: string, new_password: string, new_password_repeat: string) {
