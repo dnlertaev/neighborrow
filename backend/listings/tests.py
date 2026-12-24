@@ -198,6 +198,25 @@ class ListingAPITests(APITestCase):
         request.save()
         self.assertEqual(self.client.get(f'/api/v1/listings/{request.pk}/matches').data['count'], 0)
 
+    def test_both_listing_types_require_a_profile_phone_before_responding(self):
+        wanted = Listing.objects.create(owner=self.owner, type='request', title='Drill',
+            description='To put up a shelf', category=self.tools, duration='1 day')
+        self.neighbor.phone = ''
+        self.neighbor.save(update_fields=['phone'])
+        self.authenticate(self.neighbor)
+        for listing in (self.offer, wanted):
+            with self.subTest(kind=listing.type):
+                url = f'/api/v1/listings/{listing.pk}/interest'
+                response = self.client.post(url, {'phone': '+77001234567'}, format='json')
+                self.assertEqual(response.status_code, 400)
+                self.assertIn('phone number', str(response.data['detail']))
+                self.assertFalse(Interest.objects.filter(listing=listing).exists())
+                self.assertFalse(Activity.objects.filter(listing=listing).exists())
+        self.assertEqual(self.client.patch('/api/v1/auth/me', {'phone': '+77001234567'},
+                                           format='json').status_code, 200)
+        for listing in (self.offer, wanted):
+            self.assertEqual(self.client.post(f'/api/v1/listings/{listing.pk}/interest').status_code, 201)
+
     def test_interest_is_idempotent_and_activity_is_private(self):
         url = f'/api/v1/listings/{self.offer.pk}/interest'
         self.client.force_authenticate(user=None)

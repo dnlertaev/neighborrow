@@ -131,6 +131,8 @@ class ListingViewSet(viewsets.ModelViewSet):
             raise ValidationError({'detail': 'You cannot respond to your own listing.'})
         if not listing.available or (listing.needed_until and listing.needed_until < timezone.localdate()):
             raise ValidationError({'detail': 'This listing is no longer available.'})
+        if not request.user.phone.strip():
+            raise ValidationError({'detail': 'Add your phone number in your profile before responding to a listing.'})
         interest, created = Interest.objects.get_or_create(listing=listing, user=request.user)
         if created:
             event = 'offer_requested' if listing.type == 'offer' else 'request_response'
