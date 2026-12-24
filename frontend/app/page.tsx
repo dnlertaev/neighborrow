@@ -23,11 +23,38 @@ function apiBase() {
   return `${window.location.protocol}//${window.location.hostname}:8000/api/v1`;
 }
 const api = new NeighborrowApi(apiBase);
-// No maxLength on the field: typed or pasted "8 (701) 555-12-34" / "+7 701 ..." keeps only the last 10 digits.
-function phoneDigits(raw: string) { const digits = raw.replace(/\D/g, ""); return digits.length > 10 ? digits.slice(-10) : digits; }
+function phoneDigits(raw: string) {
+  const digits = raw.replace(/\D/g, "");
+  return /^[78]\d{10}$/.test(digits) ? digits.slice(1) : digits.slice(0, 10);
+}
+
 function PhoneInput({ name = "phone", defaultValue = "", required }: { name?: string; defaultValue?: string; required?: boolean }) {
   const [digits, setDigits] = useState(() => phoneDigits(defaultValue));
-  return <div className="phone-input"><span className="phone-prefix" aria-hidden="true">+7</span><Input type="tel" inputMode="numeric" pattern="[0-9]{10}" title="Enter 10 digits after +7" placeholder="7001234567" autoComplete="tel-national" aria-label="Phone number, 10 digits after +7" required={required} value={digits} onChange={e => setDigits(phoneDigits(e.target.value))} /><input type="hidden" name={name} value={digits ? `+7${digits}` : ""} /></div>;
+
+  function pastePhone(event: React.ClipboardEvent<HTMLInputElement>) {
+    // Normalize a formatted number before the browser applies maxLength.
+    event.preventDefault();
+    const input = event.currentTarget;
+    const start = input.selectionStart ?? digits.length;
+    const end = input.selectionEnd ?? start;
+    const room = 10 - digits.length + end - start;
+    const pasted = phoneDigits(event.clipboardData.getData("text/plain")).slice(0, room);
+    if (!pasted) return;
+    setDigits(digits.slice(0, start) + pasted + digits.slice(end));
+    requestAnimationFrame(() => input.setSelectionRange(start + pasted.length, start + pasted.length));
+  }
+
+  return (
+    <div className="phone-input">
+      <span className="phone-prefix" aria-hidden="true">+7</span>
+      <Input type="tel" inputMode="numeric" maxLength={10} pattern="[0-9]{10}"
+        title="Enter 10 digits after +7" placeholder="7001234567" autoComplete="tel-national"
+        aria-label="Phone number, 10 digits after +7" required={required} value={digits}
+        onChange={e => setDigits(e.target.value.replace(/\D/g, "").slice(0, 10))}
+        onPaste={pastePhone} />
+      <input type="hidden" name={name} value={digits ? `+7${digits}` : ""} />
+    </div>
+  );
 }
 const conditions = { good: "Good", like_new: "Like new", any_working: "Any working" };
 type ListingKind = Listing["type"];
