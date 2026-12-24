@@ -69,7 +69,7 @@ assert.equal((await neighbor.request(`/listings/${offer.id}/interest`, { method:
 assert.equal((await neighbor.request(`/listings/${offer.id}`)).has_responded, true);
 const contacts = await neighbor.request(`/listings/${offer.id}/contacts`); assert.equal(contacts.phone, phones.owner);
 assert((await owner.request('/activity')).results.some(a => a.type === 'offer_requested'));
-await owner.updateProfile({ first_name: 'Updated', address: 'Almaly, Almaty' });
+await owner.updateProfile({ first_name: 'Updated', last_name: 'Changed', address: 'Almaly, Almaty' });
 assert.equal((await owner.verifyResidence(complexB.id, process.env.TEST_COMPLEX_B_CODE)).residential_complex.id, complexB.id);
 await assert.rejects(owner.request(`/listings/${offer.id}`), e => e.status === 404);
 await assert.rejects(neighbor.request(`/listings/${offer.id}`), e => e.status === 404);
@@ -80,12 +80,15 @@ await assert.rejects(neighbor.request(`/listings/${movedOffer.id}`), e => e.stat
 // A fresh client with the same cookie jar models a page reload: the session is restored from the cookie.
 const restored = new NeighborrowApi(base, ownerBrowser.transport);
 assert.equal((await restored.restore()).email, 'owner@example.com');
-assert.equal((await restored.request('/auth/me')).first_name, 'Updated');
+const restoredProfile = await restored.request('/auth/me');
+assert.equal(restoredProfile.first_name, 'owner');
+assert.equal(restoredProfile.last_name, 'Neighbor');
+assert.equal(restoredProfile.address, 'Almaly, Almaty');
 await restored.logout();
 assert.equal(ownerBrowser.jar.size, 0);
 assert.equal(await new NeighborrowApi(base, ownerBrowser.transport).restore(), null);
 const reloaded = new NeighborrowApi(base, ownerBrowser.transport); await reloaded.login('owner@example.com', password);
-assert.equal((await reloaded.request('/auth/me')).first_name, 'Updated');
+assert.equal((await reloaded.request('/auth/me')).first_name, 'owner');
 assert.equal((await reloaded.request('/listings?mine=true')).count, 1);
 await reloaded.request(`/listings/${movedOffer.id}`, { method: 'PATCH', body: { available: false } });
 assert.equal((await neighbor.request(`/listings/${request.id}/matches`)).count, 0);

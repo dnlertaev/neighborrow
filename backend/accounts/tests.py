@@ -61,12 +61,15 @@ class AccountSecurityTests(APITestCase):
 
     def test_profile_update_cannot_change_identity_or_permissions(self):
         self.login()
-        response = self.client.patch('/api/v1/auth/me', {'first_name': 'Dana', 'address': 'Almaty',
+        response = self.client.patch('/api/v1/auth/me', {'first_name': 'Dana', 'last_name': 'New', 'address': 'Almaty',
             'phone': '+77001234567', 'social_url': 'https://example.com/profile',
             'email': 'other@example.com', 'is_staff': True, 'is_superuser': True}, format='json')
         self.assertEqual(response.status_code, 200, response.data)
         self.user.refresh_from_db()
-        self.assertEqual(self.user.first_name, 'Dana')
+        self.assertEqual(self.user.first_name, 'Alex')
+        self.assertEqual(self.user.last_name, '')
+        self.assertEqual(self.user.phone, '+77001234567')
+        self.assertEqual(self.user.social_url, 'https://example.com/profile')
         self.assertEqual(self.user.email, 'user@example.com')
         self.assertFalse(self.user.is_staff)
         self.assertFalse(self.user.is_superuser)

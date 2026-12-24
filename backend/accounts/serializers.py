@@ -42,7 +42,7 @@ class UserSerializer(serializers.ModelSerializer):
         model = User
         fields = ('id', 'email', 'first_name', 'last_name', 'address', 'phone', 'social_url',
                   'residential_complex', 'is_resident_verified')
-        read_only_fields = ('id', 'email', 'residential_complex', 'is_resident_verified')
+        read_only_fields = ('id', 'email', 'first_name', 'last_name', 'residential_complex', 'is_resident_verified')
 
     def validate_phone(self, value):
         return validate_phone_value(value)

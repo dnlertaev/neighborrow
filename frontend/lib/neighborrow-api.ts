@@ -150,7 +150,7 @@ export class NeighborrowApi {
     if (this.session) { this.session = { ...this.session, user }; this.emit(); }
     return user;
   }
-  async updateProfile(data: Partial<Omit<User, "id" | "email">>) {
+  async updateProfile(data: Partial<Pick<User, "address" | "phone" | "social_url">>) {
     const user = await this.request<User>("/auth/me", { method: "PATCH", body: data });
     if (this.session) { this.session = { ...this.session, user }; this.emit(); } return user;
   }
